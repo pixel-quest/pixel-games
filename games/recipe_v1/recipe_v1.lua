@@ -76,6 +76,7 @@ local tFloorStruct = {
     iBright = CColors.BRIGHT0,
     bClick = false,
     bDefect = false,
+    bLockedClick = false,
     iWeight = 0,
 }
 local tButtonStruct = { 
@@ -120,24 +121,47 @@ function StartGame(gameJson, gameConfigJson)
     tGame.CenterY = math.ceil((tGame.iMaxY-tGame.iMinY+1)/2)
 
     tGame.StartPositions = {}
+    local iAvailX = tGame.iMaxX - tGame.iMinX + 1
+    local iAvailY = tGame.iMaxY - tGame.iMinY + 1
+
     tGame.StartPositionSizeX = #CGameMode.tColors
-    tGame.StartPositionSizeY = 5
+    -- Зона 7x6 даёт внутри рамки 1px площадку 5x4 (20 клеток), чтобы 7 ингредиентов
+    -- можно было раскидать свободно и без слипания. На низких полах (<13) — 7x5 (внутри 5x3 = 15).
+    if iAvailY >= 13 then
+        tGame.StartPositionSizeY = 6
+    else
+        tGame.StartPositionSizeY = 5
+    end
 
-    local iStartX = math.floor((tGame.Cols - (tGame.iMaxX-tGame.iMinX))/2) + tGame.iMinX
-    local iX = iStartX
-    local iY = tGame.iMinY
+    local iGapX = 1
+    local iGapY = 1
+    if (tGame.StartPositionSizeY * 2 + 2) <= iAvailY then
+        iGapY = 2
+    end
 
-    for iPlayerID = 1, #CGameMode.tPlayerColors do
-        tGame.StartPositions[iPlayerID] = {}
-        tGame.StartPositions[iPlayerID].X = iX
-        tGame.StartPositions[iPlayerID].Y = iY
+    local iColsCount = math.max(1, math.floor((iAvailX + iGapX) / (tGame.StartPositionSizeX + iGapX)))
+    local iRowsCount = math.max(1, math.floor((iAvailY + iGapY) / (tGame.StartPositionSizeY + iGapY)))
+    local iTotalW = iColsCount * tGame.StartPositionSizeX + (iColsCount - 1) * iGapX
+    local iTotalH = iRowsCount * tGame.StartPositionSizeY + (iRowsCount - 1) * iGapY
 
-        iX = iX + tGame.StartPositionSizeX + 1
-        if iX + tGame.StartPositionSizeX > tGame.iMaxX then
-            iX = iStartX
-            iY = iY + tGame.StartPositionSizeY + 2
-            if iY + tGame.StartPositionSizeY > tGame.iMaxY then break; end
+    local iStartX = tGame.iMinX + math.max(0, math.floor((iAvailX - iTotalW) / 2))
+    local iStartY = tGame.iMinY + math.max(0, math.floor((iAvailY - iTotalH) / 2))
+
+    local iPlayerID = 1
+    for iRow = 0, iRowsCount - 1 do
+        for iCol = 0, iColsCount - 1 do
+            if iPlayerID > #CGameMode.tPlayerColors then break; end
+            local iX = iStartX + iCol * (tGame.StartPositionSizeX + iGapX)
+            local iY = iStartY + iRow * (tGame.StartPositionSizeY + iGapY)
+            if iX + tGame.StartPositionSizeX - 1 <= tGame.iMaxX and iY + tGame.StartPositionSizeY - 1 <= tGame.iMaxY then
+                tGame.StartPositions[iPlayerID] = {
+                    X = iX,
+                    Y = iY,
+                }
+                iPlayerID = iPlayerID + 1
+            end
         end
+        if iPlayerID > #CGameMode.tPlayerColors then break; end
     end
 
     CGameMode.InitGameMode()
@@ -288,6 +312,7 @@ CGameMode.iFinishedPlayerCount = 0
 CGameMode.tFinishedPlayer = {}
 CGameMode.tPlayerRecipeProgress = {}
 CGameMode.tPlayerClickedColor = {}
+CGameMode.tPlayerIngredients = {}
 
 CGameMode.InitGameMode = function()
     tGameStats.StageNum = 0
@@ -384,6 +409,112 @@ CGameMode.CountDownNextRound = function()
     end)
 end
 
+CGameMode.GeneratePlayerIngredients = function(iPlayerID)
+    local tPos = tGame.StartPositions[iPlayerID]
+    if not tPos then return {}; end
+
+    -- Внутренняя область зоны (без рамки 1px по периметру)
+    local iInnerX1 = tPos.X + 1
+    local iInnerX2 = tPos.X + tGame.StartPositionSizeX - 2
+    local iInnerY1 = tPos.Y + 1
+    local iInnerY2 = tPos.Y + tGame.StartPositionSizeY - 2
+
+    if iInnerX2 < iInnerX1 or iInnerY2 < iInnerY1 then
+        iInnerX1 = tPos.X
+        iInnerX2 = tPos.X + tGame.StartPositionSizeX - 1
+        iInnerY1 = tPos.Y
+        iInnerY2 = tPos.Y + tGame.StartPositionSizeY - 1
+    end
+
+    local function IsNearClicked(iX, iY)
+        for dx = -1, 1 do
+            for dy = -1, 1 do
+                local nx, ny = iX + dx, iY + dy
+                if tFloor[nx] and tFloor[nx][ny] and tFloor[nx][ny].bClick then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    -- Случайная шахматная чётность: клетки одного цвета шахматки не касаются сторонами,
+    -- поэтому ногой сложнее случайно задеть соседний неправильный ингредиент.
+    local iParity = math.random(0, 1)
+    local tPoolBest = {}      -- шахматка, не под ногой и не вплотную к ноге
+    local tPoolParity = {}    -- шахматка, не под ногой
+    local tPoolFree = {}      -- остальные свободные клетки (не под ногой)
+    local tPoolFallback = {}  -- крайний запас (если почти вся зона занята ногами)
+
+    for iX = iInnerX1, iInnerX2 do
+        for iY = iInnerY1, iInnerY2 do
+            if tFloor[iX] and tFloor[iX][iY] and not tFloor[iX][iY].bDefect then
+                local tCell = { X = iX, Y = iY }
+                local bClicked = tFloor[iX][iY].bClick
+                local bSameParity = ((iX + iY) % 2 == iParity)
+
+                if not bClicked then
+                    if bSameParity and not IsNearClicked(iX, iY) then
+                        tPoolBest[#tPoolBest + 1] = tCell
+                    elseif bSameParity then
+                        tPoolParity[#tPoolParity + 1] = tCell
+                    else
+                        tPoolFree[#tPoolFree + 1] = tCell
+                    end
+                else
+                    tPoolFallback[#tPoolFallback + 1] = tCell
+                end
+            end
+        end
+    end
+
+    ShuffleTable(tPoolBest)
+    ShuffleTable(tPoolParity)
+    ShuffleTable(tPoolFree)
+    ShuffleTable(tPoolFallback)
+
+    local tPicked = {}
+    local function HasOrthogonalNeighbor(iX, iY)
+        for i = 1, #tPicked do
+            local p = tPicked[i]
+            if (math.abs(p.X - iX) + math.abs(p.Y - iY)) == 1 then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function TakeFromPool(tPool, bAvoidAdjacent)
+        for i = 1, #tPool do
+            if #tPicked >= #CGameMode.tColors then return; end
+            local c = tPool[i]
+            if not c.bUsed and (not bAvoidAdjacent or not HasOrthogonalNeighbor(c.X, c.Y)) then
+                c.bUsed = true
+                tPicked[#tPicked + 1] = { X = c.X, Y = c.Y }
+            end
+        end
+    end
+
+    TakeFromPool(tPoolBest, true)
+    TakeFromPool(tPoolParity, true)
+    TakeFromPool(tPoolFree, true)
+    TakeFromPool(tPoolFree, false)
+    TakeFromPool(tPoolFallback, true)
+    TakeFromPool(tPoolFallback, false)
+
+    local tShuffledColors = ShuffleTable(CHelp.DeepCopy(CGameMode.tColors))
+    local tIngredients = {}
+    for i = 1, math.min(#tPicked, #tShuffledColors) do
+        tIngredients[i] = {
+            X = tPicked[i].X,
+            Y = tPicked[i].Y,
+            iColor = tShuffledColors[i],
+        }
+    end
+
+    return tIngredients
+end
+
 CGameMode.StartRound = function()
     CGameMode.tPlayerPosition = {}
     CGameMode.iPointsPlayerCount = 0
@@ -391,10 +522,26 @@ CGameMode.StartRound = function()
     CGameMode.tFinishedPlayer = {}
     CGameMode.tPlayerRecipeProgress = {}
     CGameMode.tPlayerClickedColor = {}
+    CGameMode.tPlayerIngredients = {}
+
+    -- Блокируем уже зажатые в момент старта раунда клетки, чтобы стоящий игрок
+    -- не получил мгновенный мисклик до того, как сделает шаг.
+    for iX = 1, tGame.Cols do
+        for iY = 1, tGame.Rows do
+            tFloor[iX][iY].bLockedClick = tFloor[iX][iY].bClick
+        end
+    end
 
     tGameStats.StageNum = tGameStats.StageNum + 1
     CGameMode.tRecipe = CHelp.DeepCopy(CGameMode.tColors)
     CGameMode.tRecipe = ShuffleTable(CGameMode.tRecipe)
+
+    for iPlayerID = 1, #tGame.StartPositions do
+        if tPlayerInGame[iPlayerID] then
+            CGameMode.tPlayerIngredients[iPlayerID] = CGameMode.GeneratePlayerIngredients(iPlayerID)
+        end
+    end
+
     CGameMode.bRoundOn = true
 
     CGameMode.UpdatePlayersProgress()
@@ -531,7 +678,23 @@ CPaint.PlayerZones = function()
 end
 
 CPaint.PlayerZone = function(iPlayerID, iBright)
+    local tPos = tGame.StartPositions[iPlayerID]
     local iColor = CGameMode.tPlayerColors[iPlayerID]
+    local iSizeX = tGame.StartPositionSizeX
+    local iSizeY = tGame.StartPositionSizeY
+
+    if iGameState == GAMESTATE_SETUP then
+        -- В лобби: тусклая заливка + яркая рамка цвета игрока (как в Lava Duel)
+        local iFillBright = CColors.BRIGHT15
+        local iBorderBright = CColors.BRIGHT30
+        if iBright >= tConfig.Bright then
+            iFillBright = math.max(CColors.BRIGHT15, tConfig.Bright - 2)
+            iBorderBright = tConfig.Bright
+        end
+        SetRectColorBright(tPos.X, tPos.Y, iSizeX, iSizeY, iColor, iFillBright)
+        SetRectBorderColorBright(tPos.X, tPos.Y, iSizeX, iSizeY, iColor, iBorderBright)
+        return
+    end
 
     if iGameState == GAMESTATE_GAME then
         if CGameMode.tFinishedPlayer[iPlayerID] ~= nil then
@@ -540,75 +703,77 @@ CPaint.PlayerZone = function(iPlayerID, iBright)
             elseif CGameMode.tFinishedPlayer[iPlayerID] == false then
                 iColor = CColors.RED
             end
-        else
-            iBright = iBright-2
-        end
-    end
 
-    if CGameMode.tPlayerPosition[iPlayerID] ~= nil then
-        local tLetter = tLoadedLetters[CGameMode.tPlayerPosition[iPlayerID]]
+            if CGameMode.tPlayerPosition[iPlayerID] ~= nil then
+                local tLetter = tLoadedLetters[CGameMode.tPlayerPosition[iPlayerID]]
+                if tLetter then
+                    local iOffX = math.floor((iSizeX - tLetter.iSizeX) / 2)
+                    local iOffY = math.floor((iSizeY - tLetter.iSizeY) / 2)
 
-        if tGame.MirrorGameY then
-            local iX = tGame.StartPositions[iPlayerID].X
-            local iY = tGame.StartPositions[iPlayerID].Y-1
-
-            for iLocalY = 1, tLetter.iSizeY do
-                for iLocalX = 1, tLetter.iSizeX do
-                    if tLetter.tPaint[iLocalY][iLocalX] == 1 then
-                        if tFloor[iX+iLocalX] and tFloor[iX+iLocalX][iY+iLocalY] then
-                            tFloor[iX+iLocalX][iY+iLocalY].iColor = iColor
-                            tFloor[iX+iLocalX][iY+iLocalY].iBright = iBright
+                    if tGame.MirrorGameY then
+                        local iBaseX = tPos.X + iOffX - 1
+                        local iBaseY = tPos.Y + iOffY - 1
+                        for iLocalY = 1, tLetter.iSizeY do
+                            for iLocalX = 1, tLetter.iSizeX do
+                                if tLetter.tPaint[iLocalY][iLocalX] == 1 then
+                                    local px, py = iBaseX + iLocalX, iBaseY + iLocalY
+                                    if tFloor[px] and tFloor[px][py] then
+                                        tFloor[px][py].iColor = iColor
+                                        tFloor[px][py].iBright = iBright
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        local iBaseX = tPos.X + iOffX + tLetter.iSizeX
+                        local iBaseY = tPos.Y + iOffY + tLetter.iSizeY
+                        for iLocalY = 1, tLetter.iSizeY do
+                            for iLocalX = 1, tLetter.iSizeX do
+                                if tLetter.tPaint[iLocalY][iLocalX] == 1 then
+                                    local px, py = iBaseX - iLocalX, iBaseY - iLocalY
+                                    if tFloor[px] and tFloor[px][py] then
+                                        tFloor[px][py].iColor = iColor
+                                        tFloor[px][py].iBright = iBright
+                                    end
+                                end
+                            end
                         end
                     end
                 end
+            else
+                SetRectColorBright(tPos.X, tPos.Y, iSizeX, iSizeY, iColor, iBright)
             end
-        else
-            local iX = tGame.StartPositions[iPlayerID].X+1 + tLetter.iSizeX
-            local iY = tGame.StartPositions[iPlayerID].Y + tLetter.iSizeY
-
-            for iLocalY = 1, tLetter.iSizeY do
-                for iLocalX = 1, tLetter.iSizeX do
-                    if tLetter.tPaint[iLocalY][iLocalX] == 1 then
-                        if tFloor[iX-iLocalX] and tFloor[iX-iLocalX][iY-iLocalY] then
-                            tFloor[iX-iLocalX][iY-iLocalY].iColor = iColor
-                            tFloor[iX-iLocalX][iY-iLocalY].iBright = iBright
-                        end
-                    end
-                end
-            end
+            return
         end
-    else
-        SetRectColorBright(tGame.StartPositions[iPlayerID].X, 
-            tGame.StartPositions[iPlayerID].Y, 
-            tGame.StartPositionSizeX, 
-            tGame.StartPositionSizeY, 
-            iColor, 
-            iBright)
-    end
 
-    if iGameState == GAMESTATE_GAME and CGameMode.tFinishedPlayer[iPlayerID] == nil then
-        CPaint.PlayerZonePixels(iPlayerID, tConfig.Bright)
+        if not CGameMode.bRoundOn then
+            -- Отсчёт перед раундом: тусклая заливка + яркая рамка цвета игрока (как в Lava Duel),
+            -- на рамке безопасно ждать старта, ингредиенты появятся внутри.
+            SetRectColorBright(tPos.X, tPos.Y, iSizeX, iSizeY, iColor, CColors.BRIGHT15)
+            SetRectBorderColorBright(tPos.X, tPos.Y, iSizeX, iSizeY, iColor, iBright)
+        else
+            -- Активный раунд: яркая рамка цвета игрока по периметру, внутри — тёмное поле
+            -- с раскиданными ингредиентами (чтобы любой цвет ингредиента чётко читался).
+            SetRectBorderColorBright(tPos.X, tPos.Y, iSizeX, iSizeY, iColor, iBright)
+            CPaint.PlayerZonePixels(iPlayerID, tConfig.Bright)
+        end
     end
 end
 
 CPaint.PlayerZonePixels = function(iPlayerID, iBright)
-    local iStartY = tGame.StartPositions[iPlayerID].Y
-    if not tGame.MirrorGameY then
-        iStartY = iStartY + tGame.StartPositionSizeY-2
-    end
+    local tIngredients = CGameMode.tPlayerIngredients[iPlayerID]
+    if not tIngredients then return; end
 
-    for iY = iStartY, iStartY+1 do
-        for iColor = 1, #CGameMode.tColors do
-            if iGameState == GAMESTATE_GAME then
-                local iX = tGame.StartPositions[iPlayerID].X + iColor-1
-                if (not CGameMode.tPlayerClickedColor[iPlayerID] or not CGameMode.tPlayerClickedColor[iPlayerID][CGameMode.tColors[iColor]]) and not tFloor[iX][iY].bDefect then
-                    local iColorBright = iBright
-                    tFloor[iX][iY].iColor = CGameMode.tColors[iColor]
-                    tFloor[iX][iY].iBright = iColorBright
-                    
-                    if CGameMode.bRoundOn and tFloor[iX][iY].bClick then
-                        CGameMode.PlayerClickColor(iPlayerID, CGameMode.tColors[iColor])
-                    end
+    for i = 1, #tIngredients do
+        local tIng = tIngredients[i]
+        local iX, iY, iColor = tIng.X, tIng.Y, tIng.iColor
+        if tFloor[iX] and tFloor[iX][iY] and not tFloor[iX][iY].bDefect then
+            if not CGameMode.tPlayerClickedColor[iPlayerID] or not CGameMode.tPlayerClickedColor[iPlayerID][iColor] then
+                tFloor[iX][iY].iColor = iColor
+                tFloor[iX][iY].iBright = iBright
+
+                if CGameMode.bRoundOn and tFloor[iX][iY].bClick and not tFloor[iX][iY].bLockedClick then
+                    CGameMode.PlayerClickColor(iPlayerID, iColor)
                 end
             end
         end
@@ -650,6 +815,35 @@ function SetRectColorBright(iX, iY, iSizeX, iSizeY, iColor, iBright)
                 tFloor[i][j].iColor = iColor
                 tFloor[i][j].iBright = iBright            
             end            
+        end
+    end
+end
+
+function SetRectBorderColorBright(iX, iY, iSizeX, iSizeY, iColor, iBright)
+    local iX2 = iX + iSizeX - 1
+    local iY2 = iY + iSizeY - 1
+    for i = iX, iX2 do
+        if i >= 1 and i <= tGame.Cols then
+            if iY >= 1 and iY <= tGame.Rows and not tFloor[i][iY].bAnimated then
+                tFloor[i][iY].iColor = iColor
+                tFloor[i][iY].iBright = iBright
+            end
+            if iY2 >= 1 and iY2 <= tGame.Rows and not tFloor[i][iY2].bAnimated then
+                tFloor[i][iY2].iColor = iColor
+                tFloor[i][iY2].iBright = iBright
+            end
+        end
+    end
+    for j = iY, iY2 do
+        if j >= 1 and j <= tGame.Rows then
+            if iX >= 1 and iX <= tGame.Cols and not tFloor[iX][j].bAnimated then
+                tFloor[iX][j].iColor = iColor
+                tFloor[iX][j].iBright = iBright
+            end
+            if iX2 >= 1 and iX2 <= tGame.Cols and not tFloor[iX2][j].bAnimated then
+                tFloor[iX2][j].iColor = iColor
+                tFloor[iX2][j].iBright = iBright
+            end
         end
     end
 end
@@ -751,6 +945,9 @@ function PixelClick(click)
         end
 
         tFloor[click.X][click.Y].bClick = click.Click
+        if not click.Click then
+            tFloor[click.X][click.Y].bLockedClick = false
+        end
         tFloor[click.X][click.Y].iWeight = click.Weight
     end
 end
